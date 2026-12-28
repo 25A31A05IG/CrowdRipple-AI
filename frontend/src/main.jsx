@@ -17,8 +17,7 @@ import './style.css';
 import Vision from './Vision.jsx';
 import VenueManager from './VenueManager.jsx';
 
-const api = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8001';
-
+const api = import.meta.env.VITE_API_URL || 'https://crowdripple-ai.onrender.com';
 const pages = [
   'Overview', 'Live Simulation', 'Risk Analysis',
   'Evacuation Planning', 'Incident History', 'Reports',
