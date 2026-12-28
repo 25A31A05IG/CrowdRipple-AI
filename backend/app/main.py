@@ -733,24 +733,38 @@ def evaluate(c: Evaluation):
     )
 
 
+# -----------------------------------------
+# CORS CONFIGURATION
+# -----------------------------------------
+
 allowed_origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
     "http://localhost:5174",
     "http://127.0.0.1:5174",
-    "https://crowd-ripple-ai.vercel.app"
+    "https://crowd-ripple-ai.vercel.app",
+    "https://crowd-ripple-93rer9be5-ramesh-netheti-s-projects.vercel.app"
 ]
 
-frontend_url = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+frontend_url = os.getenv(
+    "FRONTEND_URL", ""
+).strip().rstrip("/")
 
 if frontend_url:
     if frontend_url not in allowed_origins:
         allowed_origins.append(frontend_url)
 
+
 app = CORSMiddleware(
     app=api,
     allow_origins=allowed_origins,
+    allow_origin_regex=(
+        r"^https://crowd-ripple-[a-z0-9-]+"
+        r"-ramesh-netheti-s-projects\.vercel\.app$"
+    ),
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"]
+    allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
+    max_age=600
 )
