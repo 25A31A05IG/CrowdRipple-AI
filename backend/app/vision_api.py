@@ -1,3 +1,4 @@
+
 """Authorized vision inputs and camera observation integration."""
 
 from fastapi import APIRouter, HTTPException, Request
@@ -166,7 +167,7 @@ def start(c: Start):
         source = str(p)
 
     elif c.kind == "webcam":
-        source = 0
+        source = "browser"
 
     elif c.kind == "rtsp":
         if not source.startswith(
@@ -210,6 +211,39 @@ def stop():
     return result
 
 
+@router.post("/frame")
+async def webcam_frame(request: Request):
+    data = bytearray()
+
+    async for chunk in request.stream():
+        data.extend(chunk)
+
+        if len(data) > 2 * 1024 * 1024:
+            raise HTTPException(
+                status_code=413,
+                detail="Frame exceeds 2 MB"
+            )
+
+    if not data:
+        raise HTTPException(
+            status_code=400,
+            detail="Empty frame"
+        )
+
+    try:
+        vision.submit_frame(bytes(data))
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc)
+        )
+
+    return {
+        "ok": True
+    }
+
+
 @router.delete("/upload/{name}")
 def delete_upload(name: str):
     p = (UPLOAD / name).resolve()
@@ -231,3 +265,4 @@ def delete_upload(name: str):
     return {
         "deleted": True
     }
+    
