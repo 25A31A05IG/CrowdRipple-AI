@@ -1,6 +1,8 @@
-﻿import React, {
+
+import React, {
   useEffect,
-  useState
+  useState,
+  useRef
 } from "react";
 
 const api = import.meta.env.VITE_API_URL || 'https://crowdripple-ai.onrender.com';
@@ -17,17 +19,58 @@ export default function Vision() {
   const [preview, V] = useState("");
   const [heat, H] = useState(true);
 
+  const cameraRef = useRef(null);
+  const streamRef = useRef(null);
+  const timerRef = useRef(null);
+  const sessionRef = useRef(0);
+  const mountedRef = useRef(true);
+
   const running =
     s.status === "running" ||
-    s.status === "starting";
+    s.status === "starting" ||
+    s.status === "stopping";
+
+  function releaseCamera() {
+    sessionRef.current += 1;
+
+    clearInterval(timerRef.current);
+    timerRef.current = null;
+
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(
+        track => track.stop()
+      );
+
+      streamRef.current = null;
+    }
+
+    if (cameraRef.current) {
+      cameraRef.current.srcObject = null;
+    }
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+
+    return () => {
+      mountedRef.current = false;
+      releaseCamera();
+    };
+  }, []);
 
   useEffect(() => {
     let live = true;
+    let pending = false;
 
     async function poll() {
+      if (pending) return;
+
+      pending = true;
+
       try {
         const r = await fetch(
-          api + "/vision/status"
+          api + "/vision/status",
+          { cache: "no-store" }
         );
 
         if (!r.ok) {
@@ -42,6 +85,9 @@ export default function Vision() {
         if (live) {
           E("Vision service unavailable");
         }
+
+      } finally {
+        pending = false;
       }
     }
 
@@ -61,12 +107,17 @@ export default function Vision() {
   useEffect(() => {
     let active = true;
     let previous = "";
+    let pending = false;
 
     async function loadPreview() {
       if (s.status !== "running") {
         if (active) V("");
         return;
       }
+
+      if (pending) return;
+
+      pending = true;
 
       try {
         const r = await fetch(
@@ -91,6 +142,8 @@ export default function Vision() {
 
       } catch {
         // Keep the last available frame.
+      } finally {
+        pending = false;
       }
     }
 
@@ -111,12 +164,64 @@ export default function Vision() {
     };
   }, [s.status]);
 
+  useEffect(() => {
+    if (
+      streamRef.current &&
+      ["error", "cancelled", "completed"].includes(s.status)
+    ) {
+      releaseCamera();
+
+      if (s.status === "error") {
+        E(s.reason || "Webcam analysis failed");
+      }
+    }
+  }, [s.status, s.reason]);
+
   async function start() {
     try {
       E("");
       B(true);
 
       let source = url;
+
+      if (kind === "webcam") {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw Error(
+            "Camera requires HTTPS and browser permission."
+          );
+        }
+
+        releaseCamera();
+
+        const stream =
+          await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: "environment" },
+              width: { ideal: 640 },
+              height: { ideal: 480 }
+            },
+            audio: false
+          });
+
+        if (!mountedRef.current) {
+          stream.getTracks().forEach(
+            track => track.stop()
+          );
+          return;
+        }
+
+        streamRef.current = stream;
+
+        if (!cameraRef.current) {
+          throw Error("Camera preview unavailable");
+        }
+
+        cameraRef.current.srcObject = stream;
+
+        await cameraRef.current.play();
+
+        source = "browser";
+      }
 
       if (kind === "video") {
         if (!file) {
@@ -140,7 +245,7 @@ export default function Vision() {
         const j = await r.json();
 
         if (!r.ok) {
-          throw Error(j.detail);
+          throw Error(j.detail || "Upload failed");
         }
 
         source = j.id;
@@ -165,13 +270,117 @@ export default function Vision() {
       const j = await r.json();
 
       if (!r.ok) {
-        throw Error(j.detail);
+        throw Error(j.detail || "Analysis could not start");
       }
 
       S(j);
 
+      if (kind === "webcam") {
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+
+        if (!ctx) {
+          throw Error("Camera canvas unavailable");
+        }
+
+        const session = ++sessionRef.current;
+        let sending = false;
+
+        async function sendFrame() {
+          const video = cameraRef.current;
+
+          if (
+            sending ||
+            !video ||
+            video.readyState < 2 ||
+            !video.videoWidth ||
+            !video.videoHeight ||
+            session !== sessionRef.current
+          ) return;
+
+          sending = true;
+
+          try {
+            canvas.width = 640;
+
+            canvas.height = Math.max(
+              1,
+              Math.round(
+                640 * video.videoHeight / video.videoWidth
+              )
+            );
+
+            ctx.drawImage(
+              video,
+              0,
+              0,
+              canvas.width,
+              canvas.height
+            );
+
+            const blob = await new Promise(resolve =>
+              canvas.toBlob(
+                resolve,
+                "image/jpeg",
+                0.7
+              )
+            );
+
+            if (
+              !blob ||
+              session !== sessionRef.current
+            ) return;
+
+            const response = await fetch(
+              api + "/vision/frame",
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "image/jpeg"
+                },
+                body: blob
+              }
+            );
+
+            if (!response.ok) {
+              const detail = await response.json()
+                .catch(() => ({}));
+
+              throw Error(
+                detail.detail || "Webcam frame upload failed"
+              );
+            }
+
+            if (session === sessionRef.current) {
+              E("");
+            }
+
+          } catch (error) {
+            if (session === sessionRef.current) {
+              E(error.message);
+            }
+
+          } finally {
+            sending = false;
+          }
+        }
+
+        timerRef.current = setInterval(
+          sendFrame,
+          500
+        );
+
+        sendFrame();
+      }
+
     } catch (e) {
-      E(e.message);
+      releaseCamera();
+
+      E(
+        e.name === "NotAllowedError"
+          ? "Camera permission denied. Allow camera access in browser settings."
+          : e.message
+      );
 
     } finally {
       B(false);
@@ -179,6 +388,8 @@ export default function Vision() {
   }
 
   async function stop() {
+    releaseCamera();
+
     try {
       E("");
 
@@ -186,6 +397,10 @@ export default function Vision() {
         api + "/vision/stop",
         { method: "POST" }
       );
+
+      if (!r.ok) {
+        throw Error("Could not stop worker");
+      }
 
       S(await r.json());
 
@@ -522,6 +737,21 @@ export default function Vision() {
         >
           {s.status || "Unavailable"}
         </span>
+
+        <video
+          ref={cameraRef}
+          autoPlay
+          muted
+          playsInline
+          style={{
+            display: kind === "webcam" && busy
+              ? "block"
+              : "none",
+            width: "100%",
+            borderRadius: 10,
+            marginTop: 14
+          }}
+        />
 
         <div
           className="vision-preview"
