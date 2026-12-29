@@ -1,8 +1,11 @@
+
 """Local opt-in vision processing without identity recognition."""
 
 import threading
 import time
 import math
+import queue
+
 from copy import deepcopy
 from pathlib import Path
 
@@ -13,6 +16,7 @@ class Vision:
         self.stop = threading.Event()
         self.thread = None
         self.frame = None
+        self.webcam_frames = queue.Queue(maxsize=1)
 
         self.result = {
             "status": "unavailable",
@@ -40,6 +44,28 @@ class Vision:
     def preview(self):
         with self.lock:
             return self.frame
+
+    def submit_frame(self, data):
+        with self.lock:
+            if (
+                self.result.get("kind") != "webcam"
+                or self.result["status"] not in (
+                    "starting",
+                    "running"
+                )
+                or self.stop.is_set()
+            ):
+                raise ValueError("No active webcam session")
+
+            try:
+                self.webcam_frames.get_nowait()
+            except queue.Empty:
+                pass
+
+            try:
+                self.webcam_frames.put_nowait(data)
+            except queue.Full:
+                pass
 
     def cancel(self):
         with self.lock:
@@ -106,10 +132,7 @@ class Vision:
             )
 
         if kind == "webcam":
-            try:
-                source = int(source)
-            except (TypeError, ValueError):
-                raise ValueError("Invalid webcam index")
+            source = None
 
         with self.lock:
             if self.thread and self.thread.is_alive():
@@ -119,6 +142,12 @@ class Vision:
 
             self.stop.clear()
             self.frame = None
+
+            while True:
+                try:
+                    self.webcam_frames.get_nowait()
+                except queue.Empty:
+                    break
 
             self.result = {
                 "status": "starting",
@@ -156,6 +185,7 @@ class Vision:
 
         try:
             import cv2
+            import numpy as np
             from ultralytics import YOLO
 
             detector = YOLO(model)
@@ -167,19 +197,23 @@ class Vision:
                 )
                 return
 
-            if kind == "webcam":
-                cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
-            else:
+            if kind != "webcam":
                 cap = cv2.VideoCapture(source)
 
-            if not cap.isOpened():
-                raise RuntimeError("Cannot open input")
+                if not cap.isOpened():
+                    raise RuntimeError("Cannot open input")
 
             total = (
                 cap.get(cv2.CAP_PROP_FRAME_COUNT)
                 if kind == "video"
                 else 0
             )
+
+            if kind == "webcam":
+                self.update(
+                    status="running",
+                    reason="Waiting for browser camera frames."
+                )
 
             previous = {}
             stable_sides = {}
@@ -199,15 +233,29 @@ class Vision:
             start = time.monotonic()
 
             while not self.stop.is_set():
-                ok, frame = cap.read()
+                if kind == "webcam":
+                    try:
+                        data = self.webcam_frames.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+
+                    frame = cv2.imdecode(
+                        np.frombuffer(data, dtype=np.uint8),
+                        cv2.IMREAD_COLOR
+                    )
+
+                    ok = frame is not None
+
+                    if not ok:
+                        continue
+                else:
+                    ok, frame = cap.read()
 
                 if not ok:
                     if kind == "video":
                         break
 
-                    raise RuntimeError(
-                        "Feed interrupted"
-                    )
+                    raise RuntimeError("Feed interrupted")
 
                 if self.stop.is_set():
                     break
@@ -334,9 +382,7 @@ class Vision:
                                 x2,
                                 y2
                             ],
-                            "confidence": round(
-                                conf, 3
-                            ),
+                            "confidence": round(conf, 3),
                             "dx": round(dx, 5),
                             "dy": round(dy, 5)
                         })
@@ -384,13 +430,8 @@ class Vision:
                         x1 = int(gx * w / cols)
                         y1 = int(gy * h / rows)
 
-                        x2 = int(
-                            (gx + 1) * w / cols
-                        )
-
-                        y2 = int(
-                            (gy + 1) * h / rows
-                        )
+                        x2 = int((gx + 1) * w / cols)
+                        y2 = int((gy + 1) * h / rows)
 
                         if n >= 4:
                             color = (0, 0, 255)
@@ -462,10 +503,7 @@ class Vision:
                     )
 
                 fps = round(
-                    frames / max(
-                        0.001,
-                        now - start
-                    ),
+                    frames / max(0.001, now - start),
                     2
                 )
 
@@ -551,3 +589,4 @@ class Vision:
         finally:
             if cap is not None:
                 cap.release()
+                
